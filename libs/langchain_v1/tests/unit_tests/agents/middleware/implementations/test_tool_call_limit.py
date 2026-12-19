@@ -1,11 +1,15 @@
 """Unit tests for ToolCallLimitMiddleware."""
 
+from typing import TYPE_CHECKING, Any
+
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolCall, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
 
 from langchain.agents.factory import create_agent
+from langchain.agents.middleware import AgentMiddleware, HumanInTheLoopMiddleware
 from langchain.agents.middleware.tool_call_limit import (
     ExitBehavior,
     ToolCallLimitExceededError,
@@ -13,6 +17,9 @@ from langchain.agents.middleware.tool_call_limit import (
     ToolCallLimitState,
 )
 from tests.unit_tests.agents.model import FakeToolCallingModel
+
+if TYPE_CHECKING:
+    from langchain_core.runnables import RunnableConfig
 
 
 def test_middleware_initialization_validation() -> None:
@@ -851,3 +858,38 @@ def test_parallel_mixed_tool_calls_with_specific_tool_limit() -> None:
     assert len(search_success) == 1, "Should have 1 successful search call"
     assert len(search_blocked) == 2, "Should have 2 blocked search calls"
     assert len(calc_success) == 2, "All calculator calls should succeed (not limited)"
+
+
+def test_run_limit_persists_across_interrupt_resume() -> None:
+    """Resuming after an interrupt continues the run, so the run count must not reset."""
+    executed: list[str] = []
+
+    @tool
+    def send_email(to: str) -> str:
+        """Send an email."""
+        executed.append(to)
+        return f"Sent to {to}"
+
+    model = FakeToolCallingModel(
+        tool_calls=[
+            [ToolCall(name="send_email", args={"to": f"user{i}"}, id=str(i))] for i in range(3)
+        ]
+        + [[]]
+    )
+    middleware: list[AgentMiddleware[Any, Any, Any]] = [
+        HumanInTheLoopMiddleware(interrupt_on={"send_email": True}),
+        ToolCallLimitMiddleware(tool_name="send_email", run_limit=1),
+    ]
+    agent = create_agent(
+        model=model,
+        tools=[send_email],
+        middleware=middleware,
+        checkpointer=InMemorySaver(),
+    )
+    config: RunnableConfig = {"configurable": {"thread_id": "test_thread"}}
+
+    result = agent.invoke({"messages": [HumanMessage("Send three emails")]}, config)
+    while result.get("__interrupt__"):
+        result = agent.invoke(Command(resume={"decisions": [{"type": "approve"}]}), config)
+
+    assert executed == ["user0"]

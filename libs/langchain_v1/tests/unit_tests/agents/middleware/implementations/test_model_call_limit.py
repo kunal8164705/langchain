@@ -1,13 +1,14 @@
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.runtime import Runtime
+from langgraph.types import Command
 
 from langchain.agents.factory import create_agent
-from langchain.agents.middleware import InputAgentState
+from langchain.agents.middleware import AgentMiddleware, HumanInTheLoopMiddleware, InputAgentState
 from langchain.agents.middleware.model_call_limit import (
     ModelCallLimitExceededError,
     ModelCallLimitMiddleware,
@@ -231,3 +232,31 @@ def test_run_limit_resets_between_invocations() -> None:
         agent.invoke(InputAgentState(messages=[HumanMessage("Hello fourth")]), thread_config)
     error_msg = str(exc_info.value)
     assert "thread limit (3/3)" in error_msg
+
+
+def test_run_limit_persists_across_interrupt_resume() -> None:
+    """Resuming after an interrupt continues the run, so the run count must not reset."""
+    model = FakeToolCallingModel(
+        tool_calls=[
+            [{"name": "simple_tool", "args": {"value": str(i)}, "id": str(i)}] for i in range(5)
+        ]
+        + [[]]
+    )
+    middleware: list[AgentMiddleware[Any, Any, Any]] = [
+        HumanInTheLoopMiddleware(interrupt_on={"simple_tool": True}),
+        ModelCallLimitMiddleware(run_limit=2, exit_behavior="end"),
+    ]
+    agent = create_agent(
+        model=model,
+        tools=[simple_tool],
+        middleware=middleware,
+        checkpointer=InMemorySaver(),
+    )
+    config: RunnableConfig = {"configurable": {"thread_id": "test_thread"}}
+
+    result = agent.invoke({"messages": [HumanMessage("Hello")]}, config)
+    while result.get("__interrupt__"):
+        result = agent.invoke(Command(resume={"decisions": [{"type": "approve"}]}), config)
+
+    assert model.index == 2
+    assert "run limit (2/2)" in result["messages"][-1].content

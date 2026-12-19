@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NotRequired
 
 from langchain_core.messages import AIMessage, ToolCall, ToolMessage
-from langgraph.channels.untracked_value import UntrackedValue
 from langgraph.typing import ContextT
 from typing_extensions import override
 
@@ -47,7 +46,7 @@ class ToolCallLimitState(AgentState[ResponseT]):
     """
 
     thread_tool_call_count: NotRequired[Annotated[dict[str, int], PrivateStateAttr]]
-    run_tool_call_count: NotRequired[Annotated[dict[str, int], UntrackedValue, PrivateStateAttr]]
+    run_tool_call_count: NotRequired[Annotated[dict[str, int], PrivateStateAttr]]
 
 
 def _build_tool_message_content(tool_name: str | None) -> str:
@@ -143,7 +142,8 @@ class ToolCallLimitMiddleware(AgentMiddleware[ToolCallLimitState[ResponseT], Con
 
     This middleware monitors the number of tool calls made and can terminate or
     restrict execution when limits are exceeded. It supports both thread-level
-    (persistent across runs) and run-level (per invocation) call counting.
+    (persistent across runs) and run-level (per invocation) call counting. Resuming
+    after an interrupt, such as a human-in-the-loop approval, continues the same run.
 
     Configuration:
         - `exit_behavior`: How to handle when limits are exceeded
@@ -321,6 +321,24 @@ class ToolCallLimitMiddleware(AgentMiddleware[ToolCallLimitState[ResponseT], Con
                 temp_run_count += 1
 
         return allowed_calls, blocked_calls, temp_thread_count, temp_run_count
+
+    @override
+    def before_agent(
+        self, state: ToolCallLimitState[ResponseT], runtime: Runtime[ContextT]
+    ) -> dict[str, Any] | None:
+        """Reset the run-level count at the start of each run.
+
+        The count is checkpointed, so resuming after an interrupt continues the
+        same run instead of starting over.
+        """
+        return {"run_tool_call_count": {}}
+
+    @override
+    async def abefore_agent(
+        self, state: ToolCallLimitState[ResponseT], runtime: Runtime[ContextT]
+    ) -> dict[str, Any] | None:
+        """Reset the run-level count at the start of each run."""
+        return self.before_agent(state, runtime)
 
     @hook_config(can_jump_to=["end"])
     @override
