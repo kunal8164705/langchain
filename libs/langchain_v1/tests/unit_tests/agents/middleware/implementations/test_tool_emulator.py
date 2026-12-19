@@ -341,6 +341,33 @@ class TestLLMToolEmulatorBasic:
         # (get_weather would normally raise NotImplementedError)
         assert isinstance(result["messages"][-1], AIMessage)
 
+    def test_unknown_tool_is_not_emulated(self) -> None:
+        """Test that a call to a tool the agent doesn't have fails as it would without emulation."""
+        agent_model = FakeModel(
+            messages=cycle(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[{"name": "get_wether", "id": "1", "args": {"location": "NYC"}}],
+                    ),
+                    AIMessage(content="Done."),
+                ]
+            )
+        )
+        emulator_model = FakeEmulatorModel(responses=["Emulated: 65°F in NYC"])
+
+        agent = create_agent(
+            model=agent_model,
+            tools=[get_weather],
+            middleware=[LLMToolEmulator(tools=None, model=emulator_model)],
+        )
+
+        result = agent.invoke({"messages": [HumanMessage("What's the weather in NYC?")]})
+
+        tool_message = next(m for m in result["messages"] if isinstance(m, ToolMessage))
+        assert tool_message.status == "error"
+        assert "get_wether is not a valid tool" in tool_message.text
+
 
 class TestLLMToolEmulatorMultipleTools:
     """Test emulating multiple tools."""

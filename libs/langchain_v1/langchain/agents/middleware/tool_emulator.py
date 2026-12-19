@@ -149,7 +149,10 @@ class LLMToolEmulator(AgentMiddleware[AgentState[Any], ContextT], Generic[Contex
         tool_name = request.tool_call["name"]
 
         # Check if this tool should be emulated
-        should_emulate = self.emulate_all or tool_name in self.tools_to_emulate
+        # An unknown tool should fail as it would in production, not get a fake result.
+        should_emulate = request.tool is not None and (
+            self.emulate_all or tool_name in self.tools_to_emulate
+        )
 
         if not should_emulate:
             # Let it execute normally by calling the handler
@@ -207,7 +210,10 @@ class LLMToolEmulator(AgentMiddleware[AgentState[Any], ContextT], Generic[Contex
         tool_name = request.tool_call["name"]
 
         # Check if this tool should be emulated
-        should_emulate = self.emulate_all or tool_name in self.tools_to_emulate
+        # An unknown tool should fail as it would in production, not get a fake result.
+        should_emulate = request.tool is not None and (
+            self.emulate_all or tool_name in self.tools_to_emulate
+        )
 
         if not should_emulate:
             # Let it execute normally by calling the handler
