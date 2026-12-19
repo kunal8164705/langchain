@@ -1004,3 +1004,77 @@ def test_selection_call_stays_off_the_messages_stream() -> None:
 
     assert len(tool_selection_model.captured_configs) == 1
     assert "".join(part.text for part in parts if isinstance(part, AIMessage)) == "Done"
+
+
+def _selection_model(*selections: list[str]) -> FakeModel:
+    """A selection model that returns each of `selections` in turn."""
+    return FakeModel(
+        messages=iter(
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "ToolSelectionResponse", "id": str(i), "args": {"tools": s}}],
+            )
+            for i, s in enumerate(selections)
+        )
+    )
+
+
+def _tool_names(request: ModelRequest) -> list[str]:
+    names = []
+    for tool_ in request.tools:
+        assert isinstance(tool_, BaseTool)
+        names.append(tool_.name)
+    return names
+
+
+class TestUnknownToolNames:
+    """Test that unknown tool names are handled like a malformed selection."""
+
+    def _run(self, tool_selector: LLMToolSelectorMiddleware) -> list[ModelRequest]:
+        model_requests: list[ModelRequest] = []
+
+        @wrap_model_call
+        def trace_model_requests(
+            request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]
+        ) -> ModelResponse:
+            model_requests.append(request)
+            return handler(request)
+
+        agent = create_agent(
+            model=FakeModel(messages=iter([AIMessage(content="Done")])),
+            tools=[get_weather, search_web, calculate],
+            middleware=[tool_selector, trace_model_requests],
+        )
+        agent.invoke({"messages": [HumanMessage("test")]})
+        return model_requests
+
+    def test_unknown_name_is_retried(self) -> None:
+        tool_selector = LLMToolSelectorMiddleware(
+            model=_selection_model(["get_wether"], ["get_weather"]), max_retries=1
+        )
+        requests = self._run(tool_selector)
+        assert [_tool_names(r) for r in requests] == [["get_weather"]]
+
+    def test_unknown_name_falls_back_to_on_parsing_failure(self) -> None:
+        tool_selector = LLMToolSelectorMiddleware(
+            model=_selection_model(["get_wether"]), max_retries=0, on_parsing_failure="all"
+        )
+        requests = self._run(tool_selector)
+        assert [_tool_names(r) for r in requests] == [["get_weather", "search_web", "calculate"]]
+
+    def test_unknown_name_still_raises_by_default(self) -> None:
+        tool_selector = LLMToolSelectorMiddleware(
+            model=_selection_model(["get_wether"]), max_retries=0
+        )
+        with pytest.raises(ValueError, match="malformed"):
+            self._run(tool_selector)
+
+    def test_fallback_list_may_name_always_included_tools(self) -> None:
+        tool_selector = LLMToolSelectorMiddleware(
+            model=_malformed_response_model(times=100),
+            max_retries=0,
+            on_parsing_failure=["get_weather", "calculate"],
+            always_include=["calculate"],
+        )
+        requests = self._run(tool_selector)
+        assert [_tool_names(r) for r in requests] == [["get_weather", "calculate"]]

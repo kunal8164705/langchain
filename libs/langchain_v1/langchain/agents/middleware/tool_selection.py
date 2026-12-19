@@ -94,16 +94,24 @@ def _create_tool_selection_response(tools: list[BaseTool]) -> TypeAdapter[Any]:
     return TypeAdapter(ToolSelectionResponse)
 
 
-def _is_valid_selection_response(response: Any) -> TypeGuard[dict[str, Any]]:
+def _is_valid_selection_response(
+    response: Any, valid_tool_names: list[str]
+) -> TypeGuard[dict[str, Any]]:
     """Check whether a structured-output response is a well-formed tool selection.
 
     Args:
         response: Raw response from the structured-output model call.
+        valid_tool_names: Tool names available for selection.
 
     Returns:
-        `True` if `response` is a dict with a `tools` list, `False` otherwise.
+        `True` if `response` is a dict with a `tools` list naming only available
+            tools, `False` otherwise.
     """
-    return isinstance(response, dict) and isinstance(response.get("tools"), list)
+    return (
+        isinstance(response, dict)
+        and isinstance(response.get("tools"), list)
+        and all(name in valid_tool_names for name in response["tools"])
+    )
 
 
 def _render_tool_list(tools: list[BaseTool]) -> str:
@@ -176,7 +184,7 @@ class LLMToolSelectorMiddleware(AgentMiddleware[AgentState[ResponseT], ContextT,
                 These do not count against the `max_tools` limit.
             max_retries: Maximum number of retry attempts after the initial call if
                 the selection model returns a malformed response (not a dict with a
-                `tools` list).
+                `tools` list, or naming a tool that isn't available).
 
                 Must be `>= 0`.
             on_parsing_failure: Behavior once `max_retries` is exhausted and the
@@ -360,7 +368,7 @@ class LLMToolSelectorMiddleware(AgentMiddleware[AgentState[ResponseT], ContextT,
             msg = (
                 "LLMToolSelectorMiddleware: selection model returned a malformed "
                 f"response after {self.max_retries} retries (expected a dict with a "
-                f"'tools' list): {response!r}"
+                f"'tools' list of {valid_tool_names}): {response!r}"
             )
             raise ValueError(msg)
         if self.on_parsing_failure == "none":
@@ -410,13 +418,16 @@ class LLMToolSelectorMiddleware(AgentMiddleware[AgentState[ResponseT], ContextT,
 
         response = structured_model.invoke(messages, config=config)
         attempts = 0
-        while not _is_valid_selection_response(response) and attempts < self.max_retries:
+        while (
+            not _is_valid_selection_response(response, selection_request.valid_tool_names)
+            and attempts < self.max_retries
+        ):
             # Malformed structured output is usually transient, retry before giving
             # up, rather than silently degrading to no/all tools selected.
             response = structured_model.invoke(messages, config=config)
             attempts += 1
 
-        if _is_valid_selection_response(response):
+        if _is_valid_selection_response(response, selection_request.valid_tool_names):
             modified_request = self._process_selection_response(
                 response,
                 selection_request.available_tools,
@@ -431,7 +442,7 @@ class LLMToolSelectorMiddleware(AgentMiddleware[AgentState[ResponseT], ContextT,
             # (e.g. `on_parsing_failure="all"`), not raw model output that needs
             # to be capped.
             modified_request = self._process_selection_response(
-                {"tools": fallback_tool_names},
+                {"tools": [n for n in fallback_tool_names if n not in self.always_include]},
                 selection_request.available_tools,
                 selection_request.valid_tool_names,
                 request,
@@ -478,13 +489,16 @@ class LLMToolSelectorMiddleware(AgentMiddleware[AgentState[ResponseT], ContextT,
 
         response = await structured_model.ainvoke(messages, config=config)
         attempts = 0
-        while not _is_valid_selection_response(response) and attempts < self.max_retries:
+        while (
+            not _is_valid_selection_response(response, selection_request.valid_tool_names)
+            and attempts < self.max_retries
+        ):
             # Malformed structured output is usually transient, retry before giving
             # up, rather than silently degrading to no/all tools selected.
             response = await structured_model.ainvoke(messages, config=config)
             attempts += 1
 
-        if _is_valid_selection_response(response):
+        if _is_valid_selection_response(response, selection_request.valid_tool_names):
             modified_request = self._process_selection_response(
                 response,
                 selection_request.available_tools,
@@ -499,7 +513,7 @@ class LLMToolSelectorMiddleware(AgentMiddleware[AgentState[ResponseT], ContextT,
             # (e.g. `on_parsing_failure="all"`), not raw model output that needs
             # to be capped.
             modified_request = self._process_selection_response(
-                {"tools": fallback_tool_names},
+                {"tools": [n for n in fallback_tool_names if n not in self.always_include]},
                 selection_request.available_tools,
                 selection_request.valid_tool_names,
                 request,
